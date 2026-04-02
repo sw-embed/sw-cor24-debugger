@@ -1,0 +1,1504 @@
+
+
+
+
+I want to develop a debugger with breakpoints and watches that runs on an emulated (possibly also on HW) COR24 ISA.  The idea is that setting a breakpoint alters the machine code, by replacing several bytes at an offset with a jump to a routine that has access to the original machine code. It could send "?" to the UART and spin until the user enters "." to resume.  There would be some underlying mechanics to put the original code back and branch to the next opcode.  Of course conditional branches (and the condition register) need to be handled safely/reliably.  State needs to be restored exactly when resuming.  Does this make sense?  When inside the emulator, this technique is agumented by a register and memory display (which might need to be aware of breakpoints and show the original opcodes and (optionally) not show the breakpoint mechanism overlaying op codes).  When running on HW, the uart output could dump registers and the offset and opcode stopped at.  Is this feasible?
+
+Yes — this is feasible, and it is a very normal design direction for a low-level debugger on a small ISA.
+
+What you are describing is essentially a software breakpoint / trap patching mechanism, adapted to a machine that may not have a native trap instruction or full debug hardware. On COR24, especially if you control both the emulator and the generated machine code, this can work very well. The main question is not whether it makes sense, but which breakpoint strategy is safest for your ISA and instruction encoding.
+
+Restating the goal
+You want a debugger for COR24 that:
+
+runs at least in the emulator
+
+possibly also on real hardware
+
+supports:
+
+breakpoints
+
+watches
+
+register/memory display
+
+resume after stop
+
+may implement a breakpoint by:
+
+replacing original bytes at an address
+
+branching/jumping to debugger code
+
+preserving original bytes somewhere
+
+later restoring exact machine state and resuming execution
+
+That is a valid architecture.
+
+High-level design
+There are really three different mechanisms you should think about separately:
+
+Software breakpoints
+
+patch code bytes
+
+divert execution into debugger stub
+
+Single-step / resume machinery
+
+after a breakpoint hits, execute the original displaced instruction(s) safely
+
+then re-arm the breakpoint if needed
+
+Watchpoints
+
+either true memory-access watchpoints
+
+or higher-level symbolic watches that display values when stopped
+
+These are related, but the implementation details differ.
+
+Short answer on feasibility
+In the emulator
+This is very feasible and probably the best place to start.
+
+You can do all of this more safely in the emulator because:
+
+you control fetch/decode/execute
+
+you can distinguish:
+
+displayed/original bytes
+
+patched/executable bytes
+
+you can stop before executing the instruction
+
+you can inspect registers, flags/condition state, memory, stack, and decoded instruction stream
+
+you can implement watchpoints without patching program code at all
+
+On hardware
+Also feasible, but more delicate.
+
+The hard parts are:
+
+patching live code safely
+
+ensuring the inserted jump fits exactly and unambiguously
+
+preserving atomicity
+
+dealing with branches/PC-relative instructions
+
+resuming correctly without corrupting condition state or timing-sensitive code
+
+interaction with UART I/O and interrupt state
+
+So: yes in both places, but emulator-first is strongly recommended.
+
+Core architectural question: what kind of breakpoint patch?
+There are several possible breakpoint designs.
+
+Option A: Replace instruction bytes with a trap-like instruction
+This is the cleanest design if your ISA has or can add one reserved opcode.
+
+How it works
+Original instruction at address A is saved.
+
+Memory at A is replaced with BRK or DBG.
+
+CPU/emulator sees BRK and enters debugger.
+
+Debugger knows the original PC is A.
+
+To resume:
+
+restore original instruction at A
+
+execute one instruction from A
+
+reinsert BRK
+
+continue
+
+Benefits
+simple mental model
+
+does not require a whole multi-byte jump stub
+
+easier disassembly display
+
+easier to preserve exact flow
+
+closest to conventional debuggers
+
+Risks
+requires a dedicated illegal/trap opcode or emulator-recognized breakpoint opcode
+
+on hardware, needs support in monitor/debugger runtime
+
+My recommendation
+If you can change the ISA, assembler, emulator, or reserved opcode space, do this. Even if only for the emulator at first.
+
+Option B: Replace bytes with a jump to debugger stub
+This is what you proposed.
+
+How it works
+Save original bytes at address A.
+
+Overwrite bytes at A with a branch/jump to debug stub.
+
+Debug stub records stop context, interacts with user, later restores and resumes.
+
+Benefits
+works even without a native trap instruction
+
+can work on bare hardware with no debug unit
+
+Risks
+This is where the complexity climbs.
+
+You must answer:
+
+Is the jump exactly the same size as the displaced instruction(s)?
+
+What if the overwritten region spans multiple instructions?
+
+What if a branch elsewhere targets the middle of the replaced region?
+
+What if the original instruction was PC-relative?
+
+What if the inserted jump modifies condition codes / registers / flags?
+
+What if the stub must use scratch registers and clobbers state?
+
+What if code is in ROM or otherwise not writable on hardware?
+
+This can still work, but it is more like binary rewriting than a classic breakpoint.
+
+Option C: Emulator-only logical breakpoints
+No patching at all.
+
+How it works
+Emulator keeps a set of breakpoint addresses.
+
+On each fetch, if PC matches a breakpoint, stop before execution.
+
+Benefits
+easiest and safest in emulator
+
+no code patching
+
+no displaced instruction problem
+
+no need to hide overlay from disassembly
+
+easier conditional breakpoints
+
+easier step-over / step-into / temporary breakpoints
+
+My recommendation
+For the emulator, this should be your first implementation, even if your long-term hardware plan uses patching.
+
+You can still present it to the user as a normal breakpoint system.
+
+Low-level correctness issues
+Now the key part: what must be preserved exactly?
+
+1. PC / next-instruction semantics
+You must define precisely:
+
+when a breakpoint is said to occur:
+
+before fetch?
+
+after fetch?
+
+before execute?
+
+after execute?
+
+Debugger UX is usually best when a breakpoint means:
+
+“Execution stopped before the instruction at address A executes.”
+
+That makes register display, stepping, and watch evaluation far easier.
+
+In an emulator, this is trivial.
+
+In hardware with a jump patch, you are effectively stopping instead of the original instruction, which is close enough if handled carefully.
+
+2. Condition register / flags
+You called this out correctly. This is one of the biggest correctness issues.
+
+If the original displaced instruction:
+
+reads flags
+
+writes flags
+
+is branch-conditional based on flags
+
+then the debugger stub must not accidentally alter them.
+
+That means your breakpoint handler needs either:
+
+a way to save/restore the condition register explicitly, or
+
+a hard rule that the handler only uses instructions that do not affect flags, or
+
+a prologue/epilogue that reconstructs flags exactly
+
+If COR24 has a distinct condition/PSW-like state, make that state a first-class saved debug field.
+
+If condition state is implicit in a general register or recent ALU result semantics, then resume becomes harder and you may want to formalize/debug-architect this part before proceeding.
+
+3. Registers
+The handler must preserve all architecturally visible state, including:
+
+all GP registers
+
+SP
+
+FP if relevant
+
+return/link register if applicable
+
+condition/flags
+
+interrupt state if applicable
+
+any hidden execution state the CPU model uses
+
+On hardware, also consider:
+
+memory-mapped I/O state touched by the debugger
+
+UART routines that may use shared global buffers or registers
+
+4. Stack discipline
+If the debug handler uses the program stack, you risk corrupting the debuggee.
+
+Better options:
+
+Better
+dedicated debugger stack
+
+or reserved monitor RAM region for save area
+
+Worse
+borrowing current stack without guarantees
+
+For hardware, I strongly recommend:
+
+reserved debugger save block
+
+reserved debugger stack
+
+fixed entry protocol
+
+That makes the debugger closer to a monitor/service processor design, which fits your broader architecture.
+
+5. Instruction size and alignment
+This matters a lot.
+
+If COR24 instructions are fixed-width, this becomes much easier.
+
+If variable-width:
+
+you must decode instruction boundaries
+
+the inserted jump may need to overwrite multiple instructions
+
+resuming must emulate/relocate the displaced instruction sequence
+
+So the answer depends heavily on COR24 encoding.
+
+If fixed-width
+Excellent. Breakpoints are much simpler.
+
+If variable-width
+Still feasible, but you need a proper decoder and “displaced instruction” execution support.
+
+Best-practice resume model
+If using real software breakpoints, the usual safe model is:
+
+On set breakpoint
+save original instruction bytes at address A
+
+write breakpoint opcode or jump patch
+
+On hit
+save complete machine state
+
+report stop at address A
+
+On resume
+Two common ways:
+
+Method 1: restore, single-step, reinsert
+restore original bytes at A
+
+execute exactly one original instruction
+
+reinsert breakpoint at A
+
+continue
+
+This is the classic method.
+
+Method 2: execute displaced instruction from a scratch area
+keep breakpoint in place at A
+
+copy original instruction into a scratch/trampoline area
+
+execute scratch copy in a controlled way
+
+jump back to A + instruction_length
+
+continue
+
+This is often used when you cannot temporarily remove the breakpoint safely, or when multiple threads/cores exist.
+
+For your case:
+
+single-core hardware
+
+small educational ISA
+
+your own emulator
+
+Method 1 is probably simplest.
+
+Branches and PC-relative instructions
+This is the subtle part.
+
+If the original instruction at A is:
+
+a branch
+
+a call
+
+a PC-relative load
+
+anything that computes addresses relative to current PC
+
+then “execute it somewhere else” may be wrong.
+
+That is why the safest resume method is usually:
+
+restore original at original address, then execute there
+That preserves PC-relative semantics naturally.
+
+So for COR24, I would strongly prefer:
+
+breakpoint hit
+
+stop before original instruction
+
+on resume:
+
+restore original bytes at original address
+
+run from original address
+
+after one instruction, re-arm
+
+This avoids trampoline relocation bugs.
+
+Does replacing “several bytes” make sense?
+Yes, but only if you account for consequences.
+
+A jump patch that replaces several bytes is fine if:
+
+you overwrite whole instructions only
+
+no control flow can validly target the middle of that region
+
+you save the full displaced instruction sequence
+
+you have a reliable way to resume after that sequence
+
+In practice, if your ISA allows it, a single dedicated breakpoint instruction is much cleaner than replacing several bytes with a jump.
+
+So I would say:
+
+your idea is valid
+
+but “replace several bytes with jump” is a second-choice design
+
+a trap opcode or emulator-level breakpoint table is better
+
+Watches: two different meanings
+“Watches” often means two different things.
+
+1. Watch expressions / value display
+Examples:
+
+show r1
+
+show memory at 0x200
+
+show *(fp+6)
+
+show current instruction
+
+show top 8 stack words
+
+These are easy and should be implemented first.
+
+They only require evaluating/displaying values whenever execution stops.
+
+2. Watchpoints / data breakpoints
+Examples:
+
+stop when memory at 0x200 changes
+
+stop when address 0x300 is read
+
+stop when variable X becomes 5
+
+These are harder.
+
+In emulator
+Very feasible:
+
+hook memory read/write paths
+
+compare accessed address to watchpoint table
+
+stop when matched
+
+On hardware
+Much harder without hardware support:
+
+instrument every relevant load/store
+
+or use page protection / MMU features, which you probably do not have
+
+or periodically compare watched memory values, which only catches changes after the fact
+
+So for hardware, start with:
+
+watch expressions
+
+maybe write-detect on named locations if compiler/runtime cooperation exists
+
+For emulator, implement true read/write watchpoints.
+
+Recommended architecture
+Here is the design I would recommend.
+
+Phase 1: Emulator debugger without code patching
+Implement:
+
+breakpoint table keyed by address
+
+stop-before-execute semantics
+
+step into
+
+step over
+
+continue
+
+register display
+
+stack display
+
+disassembly around PC
+
+watch expressions
+
+memory watchpoints in emulator load/store path
+
+This gets you most debugger value quickly.
+
+Phase 2: Add software breakpoint patch model to emulator
+Support the hardware-like model too:
+
+save original bytes
+
+patch memory with synthetic BRK or jump
+
+debugger UI still shows original bytes by default
+
+optional “raw memory view” shows patched bytes
+
+This lets you validate the hardware-oriented design in a safe environment.
+
+Phase 3: Hardware monitor debugger
+Add:
+
+reserved debugger RAM
+
+reserved debugger stack
+
+full save area
+
+UART command loop
+
+software breakpoint patching
+
+restore/step/re-arm logic
+
+This is where you bring in your ? / . interaction model.
+
+What the hardware handler should save
+At minimum:
+
+all general registers
+
+SP
+
+FP
+
+PC of trapped instruction
+
+condition/flags
+
+debugger reason code
+
+breakpoint
+
+single-step
+
+watchpoint
+
+manual break
+
+original bytes displaced by current breakpoint
+
+breakpoint metadata
+
+address
+
+enabled/disabled
+
+temporary/permanent
+
+condition if any
+
+Optional but useful:
+
+cycle count or instruction count
+
+UART input buffer
+
+stop history ring buffer
+
+UI / usability model
+Your UART ? and . model is workable, but I would slightly extend it.
+
+Minimal
+breakpoint hit prints ?
+
+user types .
+
+execution resumes
+
+Better
+When stopped, print something like:
+
+? BP 012345  OPC=ABCD12
+R0=...
+R1=...
+SP=...
+FLAGS=...
+Then allow a tiny command set:
+
+. continue
+
+s single-step
+
+r registers
+
+m addr len memory
+
+d addr n disassemble
+
+b addr set breakpoint
+
+bc addr clear breakpoint
+
+w expr add watch
+
+q abort program / return to monitor
+
+This gives you a real debugger without much extra complexity.
+
+Risks and tradeoffs
+Benefits of your approach
+works on simple hardware
+
+no special debug silicon required
+
+aligns with classic monitor/debugger ideas
+
+gives similar behavior in emulator and hardware
+
+educationally excellent
+
+Risks
+code patching bugs can corrupt control flow
+
+resuming around conditional branches can go wrong if flags are not preserved exactly
+
+self-modifying code concerns
+
+ROM/non-writable code may prevent breakpoints
+
+watchpoints on hardware are much harder than in emulator
+
+UART-based debug I/O may perturb timing-sensitive code
+
+Conditional branches and “next opcode” concern
+You mentioned:
+
+put original code back and branch to the next opcode
+
+Be careful here.
+
+You do not generally want to “branch to the next opcode” manually unless you already know the displaced instruction is non-control-flow.
+
+Because if the original instruction is:
+
+conditional branch taken
+
+unconditional jump
+
+call
+
+return
+
+then “next opcode” is wrong.
+
+The safer rule is:
+
+Resume by executing the original instruction normally
+Not by skipping over it.
+
+That means:
+
+restore original instruction at original location
+
+arrange execution to begin at that original PC
+
+execute one instruction in the normal machine pipeline/model
+
+then stop again or re-arm breakpoint
+
+That preserves branch semantics automatically.
+
+What I would do for COR24 specifically
+Given your environment, I would recommend this exact plan.
+
+Emulator first
+Implement breakpoints as logical PC stops, not code patching.
+
+Why
+simplest
+
+no distortion of memory image
+
+easiest for watchpoints
+
+easiest for disassembly
+
+easiest for step-over / temporary breakpoints
+
+Add an ISA-level synthetic breakpoint opcode in emulator
+Even if hardware does not have it yet.
+
+reserve one illegal/unused encoding as DBG
+
+emulator traps on it
+
+assembler can emit it for tests
+
+later hardware monitor can recognize it too if you wish
+
+Hardware later
+Use either:
+
+Preferred
+A true reserved breakpoint opcode
+
+or, if unavailable:
+
+Acceptable
+A patched jump to debug stub, but only if:
+
+patch region covers whole instruction(s)
+
+handler preserves full machine state
+
+resumption restores original instruction at original address and executes it there
+
+Concrete recommendation
+Yes, it makes sense.
+But I would refine it to this:
+
+In emulator
+use breakpoint table by PC
+
+use read/write watchpoints in memory subsystem
+
+show original disassembly always
+
+optionally simulate patch breakpoints for hardware validation
+
+On hardware
+Prefer one of these in order:
+
+dedicated DBG/BRK opcode
+
+illegal opcode trap if trap handling exists
+
+patched jump stub as fallback
+
+For resume
+Never assume “next opcode.”
+Instead:
+
+restore original instruction
+
+execute from original PC
+
+let normal branch semantics decide where control goes
+
+For watches
+Split the feature set:
+
+watch expressions on both emulator and hardware
+
+true watchpoints in emulator first
+
+hardware watchpoints only later if you add compiler/runtime instrumentation
+
+Bottom line
+Your idea is not only feasible, it is a classic and respectable design for a machine without native debug hardware. The biggest engineering constraints are:
+
+exact preservation of state
+
+safe handling of condition/flag state
+
+correct resume semantics for branches and PC-relative instructions
+
+clean separation between emulator-only conveniences and real hardware limitations
+
+The one thing I would strongly change is this:
+
+do not think of resume as “put original code back and branch to the next opcode”
+
+Think of it as:
+
+restore original instruction at its original address, execute it normally exactly once, then re-arm the breakpoint if needed.
+
+That is the safer foundation.
+
+If you want, I can sketch a COR24 breakpoint state machine and a minimal monitor/debugger memory layout next.
+
+
+So, some simplifying assumptions.  We can instrument the code by adding nop bytes in many key places.  This might help prevent labels/branch-targets from being in the middle of inserted breakpoints which overlay the target plus nop.  Have debugger helpers scattered throughout the code so that the break could be a short jump to a relay routine with a long jump to the state-saving I/O debugger.  If we are generating debug binary we could also have symbol/debug info.  A restriction is that this cannot debug code that uses the UART directly.  Such code might have to be structured to be indirect/buffered somehow.  Thoughts?
+
+Yes — with those assumptions, the design gets much more practical.
+
+You are moving from a “general binary patching debugger” toward a debuggable build mode for COR24. That is a very good trade. It gives up some generality, but it dramatically reduces complexity and risk.
+
+Restating the refined design
+You are proposing a debug build discipline like this:
+
+compiler / assembler / linker intentionally insert NOP padding or dedicated patch slots
+
+breakpoint sites are only allowed at those known-safe locations
+
+helper/debug relay code is pre-linked into the image
+
+a breakpoint may be implemented as:
+
+short jump from a patch slot
+
+to a nearby relay
+
+then to a central debugger entry/save-state/UART routine
+
+debug builds may also include:
+
+symbols
+
+source/line mapping
+
+watch metadata
+
+maybe variable location info
+
+target code being debugged must not use the physical UART directly
+
+That absolutely makes sense.
+
+This is much closer to:
+
+old monitor-based embedded debugging,
+
+compiled “debug stubs,”
+
+and some RTOS/firmware debug techniques,
+
+than to a modern fully transparent debugger. For COR24, that is probably the right direction.
+
+High-level assessment
+This is feasible
+Very much so.
+
+This is simpler than arbitrary instruction patching
+Also yes.
+
+This is less general
+Yes, but in a way that is probably worth it.
+
+The key shift is:
+
+instead of trying to debug any raw binary transparently, define a debuggable binary format / build mode
+
+That lets you control:
+
+where execution may safely stop
+
+how breakpoints are inserted
+
+how much code can be displaced
+
+where relay stubs live
+
+how symbols and watches map to machine locations
+
+That is a strong architecture.
+
+Why the NOP / patch-slot idea helps
+Your biggest earlier risk was:
+
+breakpoint overlay clobbers bytes
+
+branch target might land in middle of patched bytes
+
+displaced instruction might be PC-sensitive
+
+resume becomes messy
+
+If you instead define legal breakpoint insertion points with reserved space, many of those problems shrink.
+
+Example pattern
+At selected safe points, emit:
+
+label_x:
+    nop
+    nop
+    nop
+or maybe:
+
+label_x:
+    dbgslot 3
+where dbgslot is assembler sugar for a reserved patch area.
+
+Then the debugger knows:
+
+this address is a legal breakpoint site
+
+no label/branch target will point inside the interior bytes
+
+patch size is fixed and known
+
+original bytes are “debug slot bytes,” not essential logic bytes
+
+This is a lot safer than overwriting arbitrary instructions.
+
+Even better: make patch slots explicit, not “just NOPs”
+I would recommend that you treat these as a formal debug-slot concept, not merely random nop padding.
+
+For example, conceptually:
+
+DBG_SLOT_1 — one instruction patchable site
+
+DBG_SLOT_2 — two instruction patchable site
+
+DBG_CALLSITE — safe place for relay jump
+
+DBG_PROBE id — named instrumentation point
+
+Even if they assemble to NOPs in the final binary, the toolchain should know:
+
+exact address
+
+slot size
+
+symbolic name
+
+nearest source location
+
+scope/function
+
+what register/flag constraints apply if any
+
+That makes the debugger much stronger.
+
+Architecture recommendation
+I would split this into two debugging models.
+
+1. Native emulator debugging
+For emulator-only runs:
+
+logical breakpoint table by PC
+
+no patching required
+
+memory watchpoints can be true read/write watchpoints
+
+full register/memory UI
+
+source/symbol lookup from debug info
+
+This remains your most capable debugger.
+
+2. Instrumented hardware-compatible debugging
+For debug binaries that may run on emulator or hardware:
+
+only break at declared debug slots / probes / function entries / branch-safe points
+
+patch those slots with jumps to relay code
+
+central debugger stub handles state save and UART interaction
+
+debug info provides symbolic display
+
+This gives you a realistic hardware path.
+
+That dual model is ideal because:
+
+emulator mode gives maximum power
+
+hardware-compatible mode validates the monitor/debug architecture
+
+Relay routines scattered throughout code space
+This is a good idea if COR24 jump ranges are limited.
+
+The pattern would be:
+
+break slot contains a short-range jump
+
+goes to local relay stub
+
+local relay does long-range transfer or a sequence to central debugger entry
+
+This solves branch-distance problems neatly.
+
+Benefits
+small patch footprint at break site
+
+no need for every site to reach central debugger directly
+
+scalable across large code images
+
+easier linker layout control
+
+Cost
+some code space overhead
+
+linker/assembler complexity
+
+need to reserve relay sections strategically
+
+Still a good trade.
+
+Strong recommendation: use a dedicated debugger save area, not the program stack
+Because you are doing a monitor-like embedded debugger, I would strongly recommend:
+
+fixed debugger control block in reserved RAM
+
+fixed debugger stack in reserved RAM
+
+fixed breakpoint table in reserved RAM
+
+fixed watch table in reserved RAM
+
+Do not depend on the debuggee stack unless absolutely necessary.
+
+That way when a breakpoint hits:
+
+switch to debugger stack
+
+save all architectural state into debugger save area
+
+run UART command loop
+
+restore state exactly
+
+resume
+
+This is much safer.
+
+Conditional branches and condition state
+Your new approach helps, but this is still a top risk.
+
+The relay and debugger entry must preserve:
+
+all GP registers
+
+SP / FP / link state
+
+condition register / flags / compare state
+
+PC of stop site
+
+maybe interrupt enable state
+
+The most important rule is still:
+
+The debug-entry path must be architecturally invisible
+From the program’s point of view, after resume it must be as though:
+
+it stopped at the slot,
+
+then continued normally,
+
+with no altered flags, registers, or memory except those intentionally changed by the user/debugger.
+
+If COR24 has no clean “save flags” instruction, then this becomes a place where you may want to augment the ISA or emulator conventions for debug builds.
+
+You may want two kinds of breakpoint sites
+This is important.
+
+Not all stop points are equally safe.
+
+Type A: stop-before-real-instruction
+A true breakpoint at an instruction boundary.
+
+This is harder, because the original instruction has not executed yet, so resume semantics matter more.
+
+Type B: probe/stop-after-safe-point
+A deliberately inserted debug probe at a location where control has already reached a stable state.
+
+Example:
+
+after a statement
+
+at function entry after prologue
+
+before return but after result is set
+
+loop top
+
+loop bottom
+
+callsite boundary
+
+These are much safer in a debug build.
+
+For an educational / embedded debugger, Type B probes are often enough for a lot of work.
+
+So I would encourage you to think not only in terms of “breakpoints” but also:
+
+probes
+
+safe stop points
+
+trace hooks
+
+function entry/exit hooks
+
+That can get you a very useful debugger faster.
+
+Symbol and debug info
+Yes, this becomes much more valuable in your new model.
+
+A debug build should probably emit a sidecar or embedded table containing at least:
+
+function names
+
+address ranges
+
+labels / safe stop points / probe IDs
+
+source file + line mapping if available
+
+variable location info where feasible
+
+stack frame metadata if your calling convention allows it
+
+Even minimal symbol support helps a lot:
+
+print stopped in FOO+6
+
+show nearest label
+
+disassemble with labels
+
+set breakpoint by symbol instead of raw address
+
+For watches, variable metadata is especially useful.
+
+Watches: what kinds make sense here?
+With your assumptions, I would split watches into four levels.
+
+Level 1: register watches
+Examples:
+
+show r0 r1 r2 fp sp
+
+show condition state
+
+always display at stop
+
+Easy and highly useful.
+
+Level 2: fixed memory watches
+Examples:
+
+watch address 0x1234
+
+display word @0x1234
+
+Easy if manual.
+
+Level 3: symbolic watches
+Examples:
+
+watch local i
+
+watch global current_task
+
+watch *(fp-3)
+
+Needs debug info and frame metadata.
+
+Level 4: true stop-on-change / stop-on-access watchpoints
+On emulator: straightforward.
+On hardware: hard, unless code is instrumented.
+
+So on hardware I would start with:
+
+display watches when stopped
+
+maybe poll/compare watched values only at probe points
+
+That gives useful behavior without needing real memory-access break hardware.
+
+UART restriction
+Your restriction is very reasonable.
+
+Statement
+Code under debug must not directly own/use the UART that the debugger uses.
+
+That is a valid and common rule.
+
+This means:
+
+direct MMIO UART use by debuggee is incompatible with debugger console I/O
+
+application I/O must go through a buffered/indirect abstraction
+
+or be disabled in debug builds
+
+That is not a flaw. It is a design constraint.
+
+Better framing of the UART rule
+Rather than saying “cannot debug code that uses UART directly,” define this as:
+
+Debug monitor owns the physical console UART
+Applications may only use:
+
+buffered console API
+
+virtual TTY abstraction
+
+deferred logging ring buffer
+
+alternate device/UART if available
+
+This is cleaner architecturally.
+
+It aligns very well with your broader service-processor / front-end monitor ideas from other projects.
+
+Recommended I/O structure for debug builds
+A good pattern would be:
+
+Physical UART
+Owned exclusively by debugger/monitor.
+
+Program-visible console API
+Program calls something like:
+
+putc
+
+getc
+
+writebuf
+
+readline
+
+But implementation depends on build mode.
+
+Non-debug build
+Console API talks directly to UART.
+
+Debug build
+Console API goes through:
+
+ring buffer
+
+monitor-mediated channel
+
+or “virtual console” multiplexed by debugger
+
+This keeps the debugger from fighting with the application.
+
+Pros and cons of your refined plan
+Benefits
+much safer than arbitrary code overlay
+
+simpler resume logic
+
+easier linker/compiler support
+
+more realistic hardware path
+
+works well with debug metadata
+
+compatible with emulator and hardware
+
+can give good symbolic debugging experience
+
+Risks
+only debug builds, not arbitrary release binaries
+
+performance/code-size overhead from probes, relays, metadata
+
+direct UART code must be refactored or excluded
+
+limited breakpoint granularity if only certain safe points are instrumented
+
+watchpoints on hardware still limited
+
+need discipline in toolchain and linker
+
+Overall, this is a very favorable trade.
+
+Recommended breakpoint taxonomy
+I would define four categories explicitly.
+
+1. Logical emulator breakpoints
+set by address
+
+no patching
+
+emulator only
+
+2. Patch-slot breakpoints
+set only on declared debug slots
+
+patch slot with short jump to relay
+
+3. Probe breakpoints
+fixed compiler/assembler-inserted instrumentation points
+
+enable/disable by editing slot contents or flags
+
+4. Temporary single-step breakpoints
+inserted only during debugger resume logic
+
+often used for step-over / step-out
+
+Making these explicit will keep your debugger architecture clean.
+
+Important subtlety: “NOP padding” alone is not enough
+This is the main caveat I would emphasize.
+
+If you merely sprinkle NOPs “in many key places,” that helps, but you still need a contract:
+
+branch targets only at start of slot, never middle
+
+slot size fixed and recorded
+
+slot patch encoding fixed
+
+relay reachability guaranteed
+
+debugger knows whether slot is before or after a semantic operation
+
+resume semantics defined per slot type
+
+So the real requirement is not random NOPs, but:
+
+structured instrumentation points with metadata
+That is the difference between a robust debugger and an ad hoc patcher.
+
+Best stepping model under this design
+With structured probes/slots, I would define:
+
+Continue
+Run until next enabled slot/breakpoint.
+
+Step into
+Resume until next slot/probe or instruction boundary of interest.
+
+Step over
+At callsites, set temporary breakpoint on the next safe slot after the call returns.
+
+Step out
+Set temporary breakpoint at caller return site, possibly using frame metadata.
+
+In emulator mode this can be more precise. On hardware/instrumented mode it may be probe-granular rather than instruction-granular, and that is okay.
+
+Suggested memory layout
+Something like this makes sense for a debug build:
+
+In ROM/code
+program text
+
+debug slots
+
+local relay stubs
+
+central debugger entry stub
+
+In reserved RAM
+debugger save area
+
+debugger stack
+
+breakpoint table
+
+watch table
+
+symbol pointer / debug-info pointer
+
+console buffers
+
+resume state / temp step state
+
+Keep this out of the program allocator and out of the normal stack/heap model.
+
+Recommended implementation order
+Phase 1
+Emulator:
+
+symbols
+
+register display
+
+memory display
+
+logical breakpoints
+
+watch expressions
+
+memory watchpoints
+
+Phase 2
+Toolchain:
+
+formal debug slot directive
+
+slot metadata emission
+
+function symbol table
+
+source line mapping if practical
+
+Phase 3
+Instrumented runtime:
+
+relay stubs
+
+central debugger entry
+
+save/restore all state
+
+UART monitor command loop
+
+Phase 4
+Resume logic:
+
+continue
+
+temporary breakpoints
+
+step into
+
+step over
+
+basic step out
+
+Phase 5
+Hardware:
+
+reserved UART ownership
+
+debug console abstraction
+
+application console indirection
+
+optional log buffering
+
+That sequence keeps risk controlled.
+
+My overall judgment
+Your refined idea is much better than trying to patch arbitrary instructions in arbitrary binaries.
+
+The main reasons it works are:
+
+you control the build
+
+you can reserve legal patch sites
+
+you can pre-place relay helpers
+
+you can emit symbols/debug metadata
+
+you can impose I/O discipline
+
+That turns a fragile binary rewriting problem into a manageable debuggable firmware architecture.
+
+Concrete recommendations
+I would adopt these rules
+Debugger breakpoints may only be set at declared debug slots or known-safe instruction boundaries.
+
+Debug slots are explicit toolchain objects, not informal NOPs.
+
+Debugger owns the physical UART in debug builds.
+
+Program I/O goes through a monitor abstraction or buffer.
+
+Emulator supports richer break/watch behavior than hardware.
+
+Hardware stepping is probe-granular first; instruction-granular later if needed.
+
+Save/restore uses dedicated debugger RAM and stack.
+
+I would avoid these initially
+arbitrary release-binary patching
+
+true hardware read/write watchpoints
+
+trying to support direct UART debuggee access
+
+patching instructions whose semantics depend heavily on PC unless you have a very precise contract
+
+Bottom line
+Yes, this refined approach is sound.
+
+The right way to think about it is not “a debugger that can patch any code,” but:
+
+a COR24 debug-build ABI with formal breakpoint slots, relay stubs, reserved monitor resources, and symbol-aware tooling.
+
+That is absolutely feasible, and it is probably the best path for both emulator and eventual hardware support.
+
+If you want, I can sketch a concrete COR24 debug-slot ABI next: slot format, relay format, save-area layout, and resume state machine.
+
+
+
+
+
